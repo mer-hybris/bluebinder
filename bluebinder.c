@@ -245,6 +245,11 @@ struct proxy {
     const struct bluetooth_hal_protocol *protocol;
 
     bool bluetooth_hal_initialized;
+    gulong config_id;
+    bool config_on;
+    bool config_requested_on;
+    bool initializing;
+    bool stopping;
 
     int death_id;
 
@@ -266,6 +271,10 @@ void
 binder_remote_died(
     GBinderRemoteObject* obj,
     void* user_data);
+
+static void configure_bt(struct proxy *proxy, gboolean bluetooth_on);
+static void stop_bt(struct proxy *proxy);
+static gboolean process_packets_once(gpointer user_data);
 
 static
 gboolean
@@ -334,7 +343,7 @@ handle_binder_reply(
 
     if (status != GBINDER_STATUS_OK || !reply) {
         fprintf(stderr, "%s: binder transaction has failed: status = %d reply = %p\n", __func__, status, reply);
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
     }
 }
 
@@ -362,7 +371,7 @@ host_write_packet(
     local_request = gbinder_client_new_request(proxy->binder_client);
     if (!local_request) {
         fprintf(stderr, "Failed to allocate local gbinder request\n");
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         return;
     }
 
@@ -388,7 +397,7 @@ host_write_packet(
         tx_code = proxy->protocol->tx_send_iso;
     } else {
         fprintf(stderr, "Received incorrect packet type from HCI client.\n");
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
     }
 
     if (tx_code != -1) {
@@ -521,57 +530,74 @@ filter_acl_packet(
     return handled;
 }
 
-static
-void
-configure_bt(
-    struct proxy *proxy,
-    gboolean bluetooth_on)
+static void
+config_reply(GBinderClient *client, GBinderRemoteReply *reply,
+             int status, void *user_data)
 {
-    int status = 0;
-    bool fail = FALSE;
+    struct proxy *proxy = user_data;
+
+    proxy->config_id = 0;
+    if (status != GBINDER_STATUS_OK || !reply) {
+        fprintf(stderr, "ERROR: %s reply: %p, %d\n",
+                proxy->config_on ? "init" : "close", reply, status);
+        proxy->bluetooth_hal_initialized = FALSE;
+        proxy->initializing = FALSE;
+        proxy->stopping = TRUE;
+        // A transaction failure is not a death notification. Do not recurse
+        // through reconnect/close if the still-registered HAL rejects calls.
+        g_main_loop_quit(proxy->loop);
+    } else if (proxy->config_on != proxy->config_requested_on) {
+        configure_bt(proxy, proxy->config_requested_on);
+    } else if (proxy->stopping) {
+        g_main_loop_quit(proxy->loop);
+    } else if (proxy->bluetooth_hal_initialized) {
+        g_idle_add_full(PRIORITY_PROCESS_PACKETS_ONCE, process_packets_once, proxy, NULL);
+    }
+}
+
+static void
+configure_bt(struct proxy *proxy, gboolean bluetooth_on)
+{
+    GBinderLocalRequest *request = NULL;
+
+    if (proxy->stopping)
+        bluetooth_on = FALSE;
+    proxy->config_requested_on = bluetooth_on;
+    // Serialise HAL calls and coalesce repeated requests while initialising.
+    if (proxy->config_id || (bluetooth_on && proxy->initializing))
+        return;
 
     clear_pending_acls(proxy);
+    proxy->bluetooth_hal_initialized = FALSE;
+    proxy->config_on = bluetooth_on;
+    proxy->initializing = bluetooth_on;
+    fprintf(stderr, "Turning bluetooth %s\n", bluetooth_on ? "on" : "off");
 
     if (bluetooth_on) {
-        GBinderRemoteReply *reply;
-        GBinderLocalRequest *initialize_request;
-
-        fprintf(stderr, "Turning bluetooth on\n");
-        proxy->bluetooth_hal_initialized = FALSE;
-
-        initialize_request = gbinder_client_new_request(proxy->binder_client);
-
-        gbinder_local_request_append_local_object
-            (initialize_request, proxy->local_callbacks_object);
-
-        reply = gbinder_client_transact_sync_reply(proxy->binder_client,
-            proxy->protocol->tx_initialize, initialize_request, &status);
-
-        if (status != GBINDER_STATUS_OK) {
-            fprintf(stderr, "ERROR: init reply: %p, %d\n", reply, status);
-            fail = TRUE;
+        request = gbinder_client_new_request(proxy->binder_client);
+        if (!request) {
+            config_reply(proxy->binder_client, NULL, GBINDER_STATUS_FAILED, proxy);
+            return;
         }
-
-        gbinder_remote_reply_unref(reply);
-        gbinder_local_request_unref(initialize_request);
-    } else {
-        GBinderRemoteReply *reply;
-
-        fprintf(stderr, "Turning bluetooth off\n");
-        proxy->bluetooth_hal_initialized = FALSE;
-
-        reply = gbinder_client_transact_sync_reply(proxy->binder_client,
-            proxy->protocol->tx_close, NULL, &status);
-
-        if (status != GBINDER_STATUS_OK) {
-            fprintf(stderr, "ERROR: close reply: %p, %d\n", reply, status);
-            fail = TRUE;
-        }
-        gbinder_remote_reply_unref(reply);
+        gbinder_local_request_append_local_object(request, proxy->local_callbacks_object);
     }
+    proxy->config_id = gbinder_client_transact(proxy->binder_client,
+        bluetooth_on ? proxy->protocol->tx_initialize : proxy->protocol->tx_close,
+        0, request, config_reply, NULL, proxy);
+    gbinder_local_request_unref(request);
+    if (!proxy->config_id)
+        config_reply(proxy->binder_client, NULL, GBINDER_STATUS_FAILED, proxy);
+}
 
-    if (fail) {
-        binder_remote_died(NULL, proxy);
+static void
+stop_bt(struct proxy *proxy)
+{
+    if (!proxy->stopping) {
+        proxy->stopping = TRUE;
+        if (proxy->config_id || proxy->config_on || proxy->bluetooth_hal_initialized)
+            configure_bt(proxy, FALSE);
+        else
+            g_main_loop_quit(proxy->loop);
     }
 }
 
@@ -588,14 +614,14 @@ host_read_callback(
 
     if (io_conditions & (G_IO_ERR | G_IO_NVAL)) {
         fprintf(stderr, "Error from host descriptor\n");
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         proxy->gio_channel_event_id = 0;
         return G_SOURCE_REMOVE;
     }
 
     if (io_conditions & (G_IO_HUP)) {
         fprintf(stderr, "Remote hangup of host descriptor\n");
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         proxy->gio_channel_event_id = 0;
         return G_SOURCE_REMOVE;
     }
@@ -612,14 +638,15 @@ host_read_callback(
 
     if (status == G_IO_STATUS_ERROR) {
         fprintf(stderr, "Read from host descriptor failed: %s\n", error->message);
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         proxy->gio_channel_event_id = 0;
         return G_SOURCE_REMOVE;
     }
 
     proxy->host_len += len;
 
-    if (!proxy->bluetooth_hal_initialized) {
+    if (!proxy->bluetooth_hal_initialized || proxy->config_id ||
+        !proxy->config_requested_on || proxy->stopping) {
         fprintf(stderr, "delaying writing host command to controller until bt is up\n");
         return G_SOURCE_CONTINUE;
     }
@@ -637,6 +664,10 @@ process_packets(
     hci_sco_hdr *sco_hdr;
     hci_iso_hdr *iso_hdr;
     uint16_t pktlen;
+
+    if (!proxy->bluetooth_hal_initialized || proxy->config_id ||
+        !proxy->config_requested_on || proxy->stopping)
+        return G_SOURCE_CONTINUE;
 
 process_packet:
     if (proxy->host_len < 1) {
@@ -681,7 +712,7 @@ process_packet:
         default:
             fprintf(stderr, "Received unknown host packet type 0x%02x\n",
                 proxy->host_buf[0]);
-            g_main_loop_quit(proxy->loop);
+            stop_bt(proxy);
             proxy->gio_channel_event_id = 0;
             return G_SOURCE_REMOVE;
     }
@@ -759,7 +790,7 @@ signal_callback(
     struct proxy *proxy = user_data;
 
     fprintf(stderr, "Received signal, quitting\n");
-    g_main_loop_quit(proxy->loop);
+    stop_bt(proxy);
 
     return G_SOURCE_CONTINUE;
 }
@@ -773,6 +804,18 @@ binder_remote_died(
     struct proxy *proxy = user_data;
     char *fqname = NULL;
     int status;
+
+    if (proxy->config_id) {
+        gbinder_client_cancel(proxy->binder_client, proxy->config_id);
+        proxy->config_id = 0;
+    }
+    proxy->bluetooth_hal_initialized = FALSE;
+    proxy->initializing = FALSE;
+    proxy->config_on = FALSE;
+    if (proxy->stopping) {
+        g_main_loop_quit(proxy->loop);
+        return;
+    }
 
     fprintf(stderr, "Remote has died, trying to reconnect...\n");
     clear_pending_acls(proxy);
@@ -811,7 +854,7 @@ binder_remote_died(
     return;
 
 failed:
-    g_main_loop_quit(proxy->loop);
+    stop_bt(proxy);
 }
 
 static
@@ -931,23 +974,26 @@ check_bt_state(
     int sk = -1;
     struct hci_dev_info di;
 
+    if (proxy->stopping)
+        return G_SOURCE_REMOVE;
+
     if (!read_rfkill_name(proxy->own_hci_index, hciname, sizeof(hciname))) {
         fprintf(stderr, "Couldn't read rfkill name for idx %d!\n", proxy->own_hci_index);
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         return G_SOURCE_REMOVE;
     }
 
     sscanf(hciname, "hci%d", &hci_index);
     if (hci_index < 0) {
         fprintf(stderr, "Couldn't get hci index %s!\n", hciname);
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         return G_SOURCE_REMOVE;
     }
 
     sk = socket(PF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
     if (sk < 0) {
         fprintf(stderr, "Couldn't open bt socket %s!\n", strerror(errno));
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         return G_SOURCE_REMOVE;
     }
 
@@ -955,7 +1001,7 @@ check_bt_state(
 
     if (ioctl(sk, HCIGETDEVINFO, (void *) &di) < 0) {
         fprintf(stderr, "Couldn't get hci dev info!\n");
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         return G_SOURCE_REMOVE;
     }
     close(sk);
@@ -1039,14 +1085,16 @@ bluebinder_callbacks_transact(
                 is_success = FALSE;
             }
 
+            proxy->initializing = FALSE;
             if (!is_success) {
                 proxy->bluetooth_hal_initialized = FALSE;
                 fprintf(stderr, "Bluetooth binder service failed\n");
                 /* we need to tell BT service that we properly handled Status::INITIALIZATION_ERROR */
-            } else {
+            } else if (proxy->config_on && !proxy->stopping) {
                 proxy->bluetooth_hal_initialized = TRUE;
                 fprintf(stderr, "Bluetooth binder initialized successfully\n");
-                g_idle_add_full(PRIORITY_PROCESS_PACKETS_ONCE, process_packets_once, proxy, NULL);
+                if (!proxy->config_id)
+                    g_idle_add_full(PRIORITY_PROCESS_PACKETS_ONCE, process_packets_once, proxy, NULL);
             }
 
             *status = GBINDER_STATUS_OK;
@@ -1063,7 +1111,7 @@ bluebinder_callbacks_transact(
                 vec = gbinder_reader_read_byte_array(&reader, &count);
                 if (!vec) {
                     fprintf(stderr, "Failed to read byte array from AIDL transaction\n");
-                    g_main_loop_quit(proxy->loop);
+                    stop_bt(proxy);
                     *status = GBINDER_STATUS_FAILED;
                     return NULL;
                 }
@@ -1071,7 +1119,7 @@ bluebinder_callbacks_transact(
                 vec = gbinder_reader_read_hidl_vec(&reader, &count, &elemsize);
                 if (elemsize != 1) {
                     fprintf(stderr, "Received unexpected array element size, expected sizeof(uint8_t)\n");
-                    g_main_loop_quit(proxy->loop);
+                    stop_bt(proxy);
                     *status = GBINDER_STATUS_FAILED;
                     return NULL;
                 }
@@ -1132,13 +1180,13 @@ bluebinder_callbacks_transact(
             return gbinder_local_reply_append_int32(gbinder_local_object_new_reply(obj), 0);
         } else {
             fprintf(stderr, "Unknown binder transaction.\n");
-            g_main_loop_quit(proxy->loop);
+            stop_bt(proxy);
             *status = GBINDER_STATUS_FAILED;
             return NULL;
         }
     } else {
         fprintf(stderr, "Unknown binder interface.\n");
-        g_main_loop_quit(proxy->loop);
+        stop_bt(proxy);
         *status = GBINDER_STATUS_FAILED;
         return NULL;
     }
@@ -1241,8 +1289,6 @@ int main(int argc, char *argv[])
     guint sigtrm = 0;
     guint sigint = 0;
 
-    GBinderRemoteReply* reply = NULL;
-
     memset(&proxy, 0, sizeof(struct proxy));
     proxy.own_hci_index = -1;
     proxy.global_bt_rfkill_index = -1;
@@ -1280,7 +1326,6 @@ int main(int argc, char *argv[])
 
     if (!proxy.binder_client) {
         fprintf(stderr, "Failed to connect to bluetooth binder service\n");
-        g_main_loop_quit(proxy.loop);
         goto unref;
     }
 
@@ -1349,20 +1394,6 @@ int main(int argc, char *argv[])
 
         proxy.loop = g_main_loop_new(NULL, FALSE);
         g_main_loop_run(proxy.loop);
-        g_main_loop_unref(proxy.loop);
-    }
-
-    if (proxy.bluetooth_hal_initialized) {
-        fprintf(stderr, "Turning bluetooth off on stop.\n");
-        reply = gbinder_client_transact_sync_reply
-            (proxy.binder_client, proxy.protocol->tx_close, NULL, &status);
-
-        if (status != GBINDER_STATUS_OK) {
-            fprintf(stderr, "ERROR: close reply: %p, %d\n", reply, status);
-        }
-
-        gbinder_client_unref(proxy.binder_client);
-        proxy.binder_client = NULL;
     }
 
     if (sigtrm) {
@@ -1376,6 +1407,12 @@ int main(int argc, char *argv[])
     gbinder_remote_object_remove_handler(proxy.remote, proxy.death_id);
 
 unref:
+
+    if (proxy.config_id)
+        gbinder_client_cancel(proxy.binder_client, proxy.config_id);
+    gbinder_client_unref(proxy.binder_client);
+    if (proxy.loop)
+        g_main_loop_unref(proxy.loop);
 
     gbinder_local_object_unref(proxy.local_callbacks_object);
 
