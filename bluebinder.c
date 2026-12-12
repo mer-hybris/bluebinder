@@ -245,6 +245,7 @@ struct proxy {
     const struct bluetooth_hal_protocol *protocol;
 
     bool bluetooth_hal_initialized;
+    bool reset_host_on_init;
 
     int death_id;
 
@@ -559,6 +560,7 @@ configure_bt(
 
         fprintf(stderr, "Turning bluetooth off\n");
         proxy->bluetooth_hal_initialized = FALSE;
+        proxy->reset_host_on_init = FALSE;
 
         reply = gbinder_client_transact_sync_reply(proxy->binder_client,
             proxy->protocol->tx_close, NULL, &status);
@@ -806,7 +808,17 @@ binder_remote_died(
 
     proxy->binder_client = gbinder_client_new(proxy->remote, proxy->protocol->service_iface);
 
-    configure_bt(proxy, FALSE);
+    /*
+     * The restarted HAL is not initialized. Bring it back to the power state
+     * the host asked for: no rfkill event comes to do it, and host packets
+     * wait for bluetooth_hal_initialized until then.
+     */
+    if (proxy->bluetooth_powered_known && proxy->bluetooth_powered) {
+        proxy->reset_host_on_init = TRUE;
+        configure_bt(proxy, TRUE);
+    } else {
+        configure_bt(proxy, FALSE);
+    }
 
     return;
 
@@ -1041,11 +1053,25 @@ bluebinder_callbacks_transact(
 
             if (!is_success) {
                 proxy->bluetooth_hal_initialized = FALSE;
+                proxy->reset_host_on_init = FALSE;
                 fprintf(stderr, "Bluetooth binder service failed\n");
                 /* we need to tell BT service that we properly handled Status::INITIALIZATION_ERROR */
             } else {
                 proxy->bluetooth_hal_initialized = TRUE;
                 fprintf(stderr, "Bluetooth binder initialized successfully\n");
+                if (proxy->reset_host_on_init) {
+                    /*
+                     * The restarted controller lost the host's configuration
+                     * (scan mode, event masks, ...). Report a hardware error,
+                     * so that the host resets and sets it up again.
+                     */
+                    static const uint8_t hw_error[] = { HCI_EVENT_PKT, 0x10, 0x01, 0x00 };
+
+                    proxy->reset_host_on_init = FALSE;
+                    proxy->host_len = 0;
+                    fprintf(stderr, "Asking the host to reset the restarted controller\n");
+                    dev_write_packet(proxy, (void *) hw_error, sizeof(hw_error));
+                }
                 g_idle_add_full(PRIORITY_PROCESS_PACKETS_ONCE, process_packets_once, proxy, NULL);
             }
 
